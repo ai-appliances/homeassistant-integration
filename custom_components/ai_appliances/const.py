@@ -1,5 +1,7 @@
 """Constants for the AI Appliances integration."""
 
+from homeassistant.components.vacuum import VacuumEntityFeature
+
 DOMAIN = "ai_appliances"
 
 # Config entry keys.
@@ -19,8 +21,25 @@ OAUTH_TOKEN_URL = "https://app.ai-appliance.store/api/oauth/token"
 # that address. The options let a self-hosted backend replace it.
 DEFAULT_BACKEND_URL = "wss://app.ai-appliance.store/ha-channel"
 
-# v1 scope (ADR-0006): what the speaker may switch, and what it may only read.
-CONTROL_DOMAINS = {"light", "switch", "fan"}
+# v1 scope (ADR-0006, ADR-0027): per-domain service allowlists for call_service,
+# and read-only sensor domains.
+ALLOWED_SERVICES: dict[str, frozenset[str]] = {
+    "light": frozenset({"turn_on", "turn_off"}),
+    "switch": frozenset({"turn_on", "turn_off"}),
+    "fan": frozenset({"turn_on", "turn_off"}),
+    "vacuum": frozenset({"start", "pause", "stop", "return_to_base", "locate", "clean_area"}),
+}
+CONTROL_DOMAINS = set(ALLOWED_SERVICES)
 READ_DOMAINS = {"sensor", "binary_sensor"}
 # Never sent to the backend and never executed, even when exposed.
 SECURITY_DOMAINS = {"lock", "alarm_control_panel", "cover"}
+
+# Fixed v1 order of vacuum capabilities mapped to HA feature flags (ADR-0027).
+VACUUM_CAPABILITY_FEATURES: tuple[tuple[str, VacuumEntityFeature], ...] = (
+    ("start", VacuumEntityFeature.START),
+    ("pause", VacuumEntityFeature.PAUSE),
+    ("stop", VacuumEntityFeature.STOP),
+    ("return_to_base", VacuumEntityFeature.RETURN_HOME),
+    ("locate", VacuumEntityFeature.LOCATE),
+    ("clean_area", VacuumEntityFeature.CLEAN_AREA),
+)
