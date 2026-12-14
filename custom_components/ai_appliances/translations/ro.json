@@ -1,0 +1,67 @@
+{
+  "config": {
+    "step": {
+      "pick_implementation": {
+        "title": "Alege metoda de autentificare"
+      },
+      "reauth_confirm": {
+        "title": "Asociază contul AI Appliances",
+        "description": "Home Assistant trebuie asociat (din nou) cu contul tău AI Appliances. Vei fi redirecționat către pagina AI Appliances pentru a permite accesul."
+      },
+      "room_links": {
+        "title": "Asocieri camere",
+        "description": "Asociază camerele din «{home_name}» cu zonele din Home Assistant. Fiecare zonă poate fi asociată cu o singură cameră.",
+        "data": {
+          "create_from_areas": "Creează camere în AI Appliances din zonele Home Assistant"
+        }
+      }
+    },
+    "error": {
+      "duplicate_area": "Fiecare zonă Home Assistant poate fi selectată o singură dată.",
+      "validation_failed": "Nu s-au putut salva asocierile camerelor. Verifică selecțiile și încearcă din nou."
+    },
+    "abort": {
+      "already_configured": "AI Appliances este deja configurat.",
+      "single_instance_allowed": "AI Appliances este deja configurat.",
+      "reauth_successful": "Contul este asociat."
+    },
+    "create_entry": {
+      "default": "Asociat. Alege dispozitivele pe care le poate controla boxa în Setări → Asistenți vocali → Expunere."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "AI Appliances",
+        "menu_options": {
+          "room_links": "Asocieri camere",
+          "backend_url": "Adresă server"
+        }
+      },
+      "room_links": {
+        "title": "Asocieri camere",
+        "description": "Asociază camerele din «{home_name}» cu zonele din Home Assistant. Fiecare zonă poate fi asociată cu o singură cameră.",
+        "data": {
+          "create_from_areas": "Creează camere în AI Appliances din zonele Home Assistant"
+        }
+      },
+      "backend_url": {
+        "title": "Server vocal",
+        "description": "Modifică doar dacă folosești propriul tău server vocal AI Appliances.",
+        "data": {
+          "backend_url": "URL canal server vocal"
+        }
+      }
+    },
+    "error": {
+      "duplicate_area": "Fiecare zonă Home Assistant poate fi selectată o singură dată.",
+      "validation_failed": "Nu s-au putut salva asocierile camerelor. Verifică selecțiile și încearcă din nou.",
+      "cannot_connect": "Nu s-a putut contacta AI Appliances. Încearcă din nou mai târziu."
+    },
+    "abort": {
+      "cannot_connect": "Nu s-a putut contacta AI Appliances. Încearcă din nou mai târziu.",
+      "reauth_required": "Te rugăm să reasociezi mai întâi contul AI Appliances.",
+      "no_areas": "Creează cel puțin o zonă în Home Assistant înainte de a asocia camerele."
+    }
+  }
+}

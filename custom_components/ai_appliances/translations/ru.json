@@ -7,7 +7,18 @@
       "reauth_confirm": {
         "title": "Привяжите аккаунт AI Appliances",
         "description": "Home Assistant нужно (заново) привязать к вашему аккаунту AI Appliances. Откроется страница AI Appliances, где нужно разрешить доступ."
+      },
+      "room_links": {
+        "title": "Связи комнат",
+        "description": "Свяжите комнаты дома «{home_name}» с областями Home Assistant. Одну область можно связать только с одной комнатой.",
+        "data": {
+          "create_from_areas": "Создать комнаты в AI Appliances из областей Home Assistant"
+        }
       }
+    },
+    "error": {
+      "duplicate_area": "Каждую область Home Assistant можно выбрать только один раз.",
+      "validation_failed": "Не удалось сохранить связи комнат. Проверьте выбранные значения и попробуйте снова."
     },
     "abort": {
       "already_configured": "AI Appliances уже настроен.",
@@ -21,12 +32,36 @@
   "options": {
     "step": {
       "init": {
+        "title": "AI Appliances",
+        "menu_options": {
+          "room_links": "Связи комнат",
+          "backend_url": "Адрес сервера"
+        }
+      },
+      "room_links": {
+        "title": "Связи комнат",
+        "description": "Свяжите комнаты дома «{home_name}» с областями Home Assistant. Одну область можно связать только с одной комнатой.",
+        "data": {
+          "create_from_areas": "Создать комнаты в AI Appliances из областей Home Assistant"
+        }
+      },
+      "backend_url": {
         "title": "Голосовой сервер",
         "description": "Меняйте, только если у вас свой голосовой сервер AI Appliances.",
         "data": {
           "backend_url": "Адрес канала голосового сервера"
         }
       }
+    },
+    "error": {
+      "duplicate_area": "Каждую область Home Assistant можно выбрать только один раз.",
+      "validation_failed": "Не удалось сохранить связи комнат. Проверьте выбранные значения и попробуйте снова.",
+      "cannot_connect": "Не удалось связаться с AI Appliances. Попробуйте позже."
+    },
+    "abort": {
+      "cannot_connect": "Не удалось связаться с AI Appliances. Попробуйте позже.",
+      "reauth_required": "Сначала привяжите аккаунт AI Appliances заново.",
+      "no_areas": "Создайте хотя бы одну область в Home Assistant, прежде чем связывать комнаты."
     }
   }
 }

@@ -7,7 +7,18 @@
       "reauth_confirm": {
         "title": "Link your AI Appliances account",
         "description": "Home Assistant needs to be linked to your AI Appliances account (again). You will be sent to the AI Appliances page to allow access."
+      },
+      "room_links": {
+        "title": "Link rooms",
+        "description": "Link rooms in {home_name} to Home Assistant areas. Each area can only be linked to one room.",
+        "data": {
+          "create_from_areas": "Create rooms in AI Appliances from Home Assistant areas"
+        }
       }
+    },
+    "error": {
+      "duplicate_area": "Each Home Assistant area can only be selected once.",
+      "validation_failed": "Could not save room links. Check your selections and try again."
     },
     "abort": {
       "already_configured": "AI Appliances is already set up.",
@@ -21,12 +32,36 @@
   "options": {
     "step": {
       "init": {
+        "title": "AI Appliances",
+        "menu_options": {
+          "room_links": "Room links",
+          "backend_url": "Server address"
+        }
+      },
+      "room_links": {
+        "title": "Room links",
+        "description": "Link rooms in {home_name} to Home Assistant areas. Each area can only be linked to one room.",
+        "data": {
+          "create_from_areas": "Create rooms in AI Appliances from Home Assistant areas"
+        }
+      },
+      "backend_url": {
         "title": "Voice backend",
         "description": "Change only if you run your own AI Appliances voice backend.",
         "data": {
           "backend_url": "Voice backend channel URL"
         }
       }
+    },
+    "error": {
+      "duplicate_area": "Each Home Assistant area can only be selected once.",
+      "validation_failed": "Could not save room links. Check your selections and try again.",
+      "cannot_connect": "Could not reach AI Appliances. Try again later."
+    },
+    "abort": {
+      "cannot_connect": "Could not reach AI Appliances. Try again later.",
+      "reauth_required": "Please re-link your AI Appliances account first.",
+      "no_areas": "Create at least one area in Home Assistant before linking rooms."
     }
   }
 }
