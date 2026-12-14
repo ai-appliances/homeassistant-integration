@@ -2,13 +2,14 @@
 
 One WebSocket per config entry, opened from this Home Assistant (no inbound
 port needed). On connect and on every change the component sends the full
-registry of exposed appliances; the backend sends
+registry of exposed appliances, areas, and floors; the backend sends
 `{"commands": [{"id", "type": "call_service", "domain", "service",
 "entity_id", "data"}]}` and gets `{"type": "results", "results": [{"id",
-"ok", "error"}]}` back with the same ids. A `get_state` command (exposed
-sensors only) answers with the entity's current `state` and `unit`. A
-call_service with `only_if_on` runs only on an entity that is on right
-now; otherwise it answers `{"ok": true, "skipped": true}`.
+"ok", "error"}]}` back with the same ids. A `get_state` command answers with
+the entity's current `state` and `unit` (for exposed sensors) or `state` and
+`battery` (for exposed vacuums). A call_service with `only_if_on` runs only on
+an entity that is on right now; otherwise it answers
+`{"ok": true, "skipped": true}`.
 
 The backend resolves what the user meant; this side only executes, and only
 for entities that are still exposed to voice assistants and not in a security
@@ -18,7 +19,9 @@ domain — the first line of defence of ADR-0006.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import logging
+import math
 from typing import Any
 
 import aiohttp
@@ -30,6 +33,7 @@ from homeassistant.components.homeassistant.exposed_entities import (
 from homeassistant.components.light import ATTR_SUPPORTED_COLOR_MODES, ColorMode
 from homeassistant.const import (
     ATTR_DEVICE_CLASS,
+    ATTR_SUPPORTED_FEATURES,
     ATTR_UNIT_OF_MEASUREMENT,
     STATE_ON,
     STATE_UNAVAILABLE,
@@ -46,7 +50,13 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.config_entry_oauth2_flow import OAuth2TokenRequestError
 from homeassistant.helpers.start import async_at_started
 
-from .const import CONTROL_DOMAINS, READ_DOMAINS, SECURITY_DOMAINS
+from .const import (
+    ALLOWED_SERVICES,
+    CONTROL_DOMAINS,
+    READ_DOMAINS,
+    SECURITY_DOMAINS,
+    VACUUM_CAPABILITY_FEATURES,
+)
 from .oauth import ChannelAuthRevoked, OAuthChannelAuth, StaticChannelAuth
 
 _LOGGER = logging.getLogger(__name__)
@@ -63,6 +73,7 @@ REGISTRY_DEBOUNCE_SECONDS = 1.0
 # after its hour, or revoked) / the account unlinked this hub.
 CLOSE_TOKEN_INVALID = 4401
 CLOSE_UNLINKED = 4403
+VACUUM_SERVICE_FEATURES = dict(VACUUM_CAPABILITY_FEATURES)
 
 
 class ChannelClient:
@@ -153,18 +164,20 @@ class ChannelClient:
             return self._read(command, result)
         if command.get("type") != "call_service":
             result["error"] = "unknown_command"
-        elif entity_id.split(".")[0] != domain or domain not in CONTROL_DOMAINS:
+        elif "." not in entity_id or entity_id.split(".")[0] != domain or domain not in CONTROL_DOMAINS:
             result["error"] = "domain_not_allowed"
-        elif service not in ("turn_on", "turn_off"):
+        elif service not in ALLOWED_SERVICES[domain]:
             result["error"] = "service_not_allowed"
         elif not async_should_expose(self.hass, ASSISTANT, entity_id):
             result["error"] = "not_exposed"
-        elif command.get("only_if_on") and (
-            (state := self.hass.states.get(entity_id)) is None or state.state != STATE_ON
+        elif (
+            domain != "vacuum"
+            and command.get("only_if_on")
+            and ((state := self.hass.states.get(entity_id)) is None or state.state != STATE_ON)
         ):
-            # «Оранжевый на кухне» recolours the lights that are on; one
-            # that is off (or offline) stays as it is. Checked here, at
-            # execution time: the registry's states can be stale.
+            # Recolours only the lights that are currently on; one that is
+            # off (or offline) stays as it is. Checked at execution time
+            # because registry states can be stale. Vacuums never report "on".
             result.update(ok=True, skipped=True)
         elif (state := self.hass.states.get(entity_id)) is None or state.state in (
             STATE_UNAVAILABLE,
@@ -174,11 +187,19 @@ class ChannelClient:
             # "succeeds" — the speaker must not confirm what did not happen.
             result["error"] = "unavailable"
         else:
-            data = _light_data(command.get("data")) if domain == "light" else {}
+            if domain == "vacuum":
+                data, err = self._vacuum_service_data(service, entity_id, state, command.get("data"))
+                if err is not None:
+                    result.update(err)
+                    return result
+            elif domain == "light":
+                data = _light_data(command.get("data"))
+            else:
+                data = {}
             try:
                 async with asyncio.timeout(SERVICE_TIMEOUT_SECONDS):
                     await self.hass.services.async_call(
-                        domain, service, {"entity_id": entity_id, **data}, blocking=True
+                        domain, service, {"entity_id": entity_id, **(data or {})}, blocking=True
                     )
                 result["ok"] = True
             except TimeoutError:
@@ -188,10 +209,48 @@ class ChannelClient:
                 result["error"] = "service_failed"
         return result
 
+    def _vacuum_service_data(
+        self, service: str, entity_id: str, state: Any, raw_data: Any
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Pre-validate a vacuum call_service and return (service_data, error_fields)."""
+        required_feature = VACUUM_SERVICE_FEATURES[service]
+        attrs = state.attributes or {}
+        features = attrs.get(ATTR_SUPPORTED_FEATURES, 0)
+        if (
+            isinstance(features, bool)
+            or not isinstance(features, int)
+            or features <= 0
+            or not (features & required_feature)
+        ):
+            return None, {"error": "unsupported_feature"}
+        if service != "clean_area":
+            # Non-clean_area vacuum services take no extra parameters.
+            return {}, None
+        if not isinstance(raw_data, Mapping):
+            return None, {"error": "invalid_data"}
+        area_ids = raw_data.get("cleaning_area_id")
+        if (
+            not isinstance(area_ids, list)
+            or len(area_ids) == 0
+            or not all(isinstance(aid, str) and bool(aid.strip()) for aid in area_ids)
+        ):
+            return None, {"error": "invalid_data"}
+        entities = er.async_get(self.hass)
+        areas = ar.async_get(self.hass)
+        cleanable = _vacuum_cleanable_area_ids(entities.async_get(entity_id), areas)
+        if not cleanable:
+            return None, {"error": "area_mapping_empty"}
+        cleanable_set = set(cleanable)
+        invalid_area_ids = list(dict.fromkeys(aid for aid in area_ids if aid not in cleanable_set))
+        if invalid_area_ids:
+            return None, {"error": "invalid_area", "invalid_area_ids": invalid_area_ids}
+        return {"cleaning_area_id": list(area_ids)}, None
+
     def _read(self, command: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
-        """A sensor's current value — only what the user exposed."""
+        """Current value of an exposed sensor or vacuum."""
         entity_id = str(command.get("entity_id") or "")
-        if entity_id.split(".")[0] not in READ_DOMAINS:
+        domain = entity_id.split(".")[0]
+        if "." not in entity_id or domain not in READ_DOMAINS | {"vacuum"}:
             result["error"] = "domain_not_allowed"
         elif not async_should_expose(self.hass, ASSISTANT, entity_id):
             result["error"] = "not_exposed"
@@ -200,17 +259,65 @@ class ChannelClient:
             STATE_UNKNOWN,
         ):
             result["error"] = "unavailable"
+        elif domain == "vacuum":
+            result.update(ok=True, state=state.state, battery=self._read_vacuum_battery(entity_id, state))
         else:
-            result.update(ok=True, state=state.state, unit=state.attributes.get(ATTR_UNIT_OF_MEASUREMENT) or "")
+            attrs = state.attributes or {}
+            result.update(ok=True, state=state.state, unit=attrs.get(ATTR_UNIT_OF_MEASUREMENT) or "")
         return result
 
+    def _read_vacuum_battery(self, entity_id: str, state: Any) -> int | None:
+        """Resolve vacuum battery percent (0..100) from device sensor or legacy attribute."""
+        entities = er.async_get(self.hass)
+        entry = entities.async_get(entity_id)
+        if entry is not None and entry.device_id:
+            for candidate in er.async_entries_for_device(
+                entities, entry.device_id, include_disabled_entities=False
+            ):
+                if candidate.disabled_by is not None:
+                    continue
+                is_sensor = getattr(candidate, "domain", None) == "sensor" or candidate.entity_id.startswith(
+                    "sensor."
+                )
+                if not is_sensor:
+                    continue
+                sensor_state = self.hass.states.get(candidate.entity_id)
+                device_class = candidate.device_class or candidate.original_device_class
+                if device_class is None and sensor_state is not None:
+                    device_class = (sensor_state.attributes or {}).get(ATTR_DEVICE_CLASS)
+                if device_class != "battery" or sensor_state is None:
+                    continue
+                parsed = _parse_battery_percent(sensor_state.state)
+                if parsed is not None:
+                    return parsed
+        attrs = state.attributes or {}
+        return _parse_battery_percent(attrs.get("battery_level"))
+
     @callback
-    def registry(self) -> list[dict[str, Any]]:
-        """Exposed, user-facing appliances with their names, aliases, area and floor."""
+    def registry(self) -> dict[str, Any]:
+        """Exposed, user-facing appliances together with all hub areas and floors."""
         entities = er.async_get(self.hass)
         devices = dr.async_get(self.hass)
-        areas = ar.async_get(self.hass)
-        floors = fr.async_get(self.hass)
+        areas_reg = ar.async_get(self.hass)
+        floors_reg = fr.async_get(self.hass)
+        areas = [
+            {
+                "area_id": area.id,
+                "name": area.name,
+                "aliases": sorted(a for a in (area.aliases or ()) if isinstance(a, str)),
+                "floor_id": area.floor_id,
+            }
+            for area in areas_reg.async_list_areas()
+        ]
+        floors = [
+            {
+                "floor_id": floor.floor_id,
+                "name": floor.name,
+                "level": floor.level,
+                "aliases": sorted(a for a in (floor.aliases or ()) if isinstance(a, str)),
+            }
+            for floor in floors_reg.async_list_floors()
+        ]
         appliances = []
         for state in self.hass.states.async_all():
             domain = state.domain
@@ -221,37 +328,52 @@ class ChannelClient:
             entry = entities.async_get(state.entity_id)
             if entry is not None and (entry.entity_category is not None or entry.hidden_by is not None):
                 continue
-            area_id = entry.area_id if entry else None
-            if area_id is None and entry is not None and entry.device_id:
+            raw_area_id = entry.area_id if entry else None
+            if raw_area_id is None and entry is not None and entry.device_id:
                 device = devices.async_get(entry.device_id)
-                area_id = device.area_id if device else None
-            area = areas.async_get_area(area_id) if area_id else None
-            floor = floors.async_get_floor(area.floor_id) if area and area.floor_id else None
-            item = {
+                raw_area_id = device.area_id if device else None
+            area = areas_reg.async_get_area(raw_area_id) if raw_area_id else None
+            floor = floors_reg.async_get_floor(area.floor_id) if area and area.floor_id else None
+            attrs = state.attributes or {}
+            item: dict[str, Any] = {
                 "entity_id": state.entity_id,
                 "name": state.name,
                 # Aliases may hold a marker for "the entity's own name", not a string.
-                "aliases": sorted(a for a in entry.aliases if isinstance(a, str)) if entry else [],
+                "aliases": sorted(a for a in (entry.aliases or ()) if isinstance(a, str)) if entry else [],
+                "area_id": area.id if area else None,
                 "area": area.name if area else "",
                 "floor": floor.name if floor else "",
                 "state": state.state,
             }
             if domain == "light":
-                modes = state.attributes.get(ATTR_SUPPORTED_COLOR_MODES) or []
+                modes = attrs.get(ATTR_SUPPORTED_COLOR_MODES) or []
                 item["color"] = any(mode in COLOR_MODES for mode in modes)
                 item["color_temp"] = ColorMode.COLOR_TEMP in modes
             elif domain in READ_DOMAINS:
-                item["device_class"] = state.attributes.get(ATTR_DEVICE_CLASS) or ""
-                item["unit"] = state.attributes.get(ATTR_UNIT_OF_MEASUREMENT) or ""
+                item["device_class"] = attrs.get(ATTR_DEVICE_CLASS) or ""
+                item["unit"] = attrs.get(ATTR_UNIT_OF_MEASUREMENT) or ""
+            elif domain == "vacuum":
+                item["capabilities"] = _vacuum_capabilities(state)
+                item["cleanable_area_ids"] = _vacuum_cleanable_area_ids(entry, areas_reg)
             appliances.append(item)
-        return appliances
+        return {
+            "type": "registry",
+            "appliances": appliances,
+            "areas": areas,
+            "floors": floors,
+        }
 
     async def _send_registry(self) -> None:
         if self._ws is None or self._ws.closed:
             return
-        appliances = self.registry()
-        await self._ws.send_json({"type": "registry", "appliances": appliances})
-        _LOGGER.debug("Sent registry with %d appliances", len(appliances))
+        payload = self.registry()
+        await self._ws.send_json(payload)
+        _LOGGER.debug(
+            "Sent registry with %d appliances, %d areas, %d floors",
+            len(payload["appliances"]),
+            len(payload["areas"]),
+            len(payload["floors"]),
+        )
 
     @callback
     def _schedule_resend(self, *_: Any) -> None:
@@ -282,6 +404,61 @@ class ChannelClient:
         if self._resend is not None:
             self._resend.cancel()
             self._resend = None
+
+
+def _vacuum_capabilities(state: Any) -> list[str]:
+    """Return supported v1 vacuum action names in fixed contract order."""
+    attrs = state.attributes or {}
+    raw = attrs.get(ATTR_SUPPORTED_FEATURES, 0)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        return []
+    return [name for name, bit in VACUUM_CAPABILITY_FEATURES if raw & bit]
+
+
+def _vacuum_cleanable_area_ids(entry: Any, areas: ar.AreaRegistry) -> list[str]:
+    """Return live HA area_ids mapped to non-empty segments on a vacuum entry."""
+    if entry is None or not isinstance(entry.options, Mapping):
+        return []
+    vacuum_opts = entry.options.get("vacuum")
+    if not isinstance(vacuum_opts, Mapping):
+        return []
+    area_mapping = vacuum_opts.get("area_mapping")
+    if not isinstance(area_mapping, Mapping):
+        return []
+    cleanable: list[str] = []
+    for area_id, segments in area_mapping.items():
+        if not isinstance(area_id, str) or not area_id:
+            continue
+        if not isinstance(segments, (list, tuple, set)) or len(segments) == 0:
+            continue
+        if areas.async_get_area(area_id) is None:
+            continue
+        cleanable.append(area_id)
+    return cleanable
+
+
+def _parse_battery_percent(raw: Any) -> int | None:
+    """Parse a battery reading into a rounded 0..100 integer, or None if invalid."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text or text.lower() in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            return None
+    elif isinstance(raw, (int, float)):
+        value = float(raw)
+    else:
+        return None
+    if not math.isfinite(value):
+        return None
+    rounded = round(value)
+    if 0 <= rounded <= 100:
+        return rounded
+    return None
 
 
 def _light_data(raw: Any) -> dict[str, Any]:
