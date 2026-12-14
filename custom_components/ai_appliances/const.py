@@ -15,6 +15,11 @@ CONF_DEV_TOKEN = "dev_token"
 OAUTH_CLIENT_ID = "ai-appliances-home-assistant"
 OAUTH_AUTHORIZE_URL = "https://app.ai-appliance.store/oauth/authorize"
 OAUTH_TOKEN_URL = "https://app.ai-appliance.store/api/oauth/token"
+API_BASE_URL = "https://app.ai-appliance.store/api"
+
+# Form constants for the room-linking wizard (ADR-0027 §4).
+CONF_CREATE_FROM_AREAS = "create_from_areas"
+UNLINKED_AREA_VALUE = "__none__"
 
 # The channel on our own domain: the frontend's nginx proxies it to wherever
 # voice-backend runs, so installed integrations never learn (or depend on)
