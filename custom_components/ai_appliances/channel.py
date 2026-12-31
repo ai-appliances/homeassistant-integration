@@ -9,7 +9,11 @@ registry of exposed appliances, areas, and floors; the backend sends
 the entity's current `state` and `unit` (for exposed sensors) or `state` and
 `battery` (for exposed vacuums). A call_service with `only_if_on` runs only on
 an entity that is on right now; otherwise it answers
-`{"ok": true, "skipped": true}`.
+`{"ok": true, "skipped": true}`. A successful call_service also answers with
+the entity's `state` right after the call.
+
+Between registries, `{"type": "states", "states": [...]}` carries every change
+of an exposed appliance's state, whoever made it (ADR-0036).
 
 The backend resolves what the user meant; this side only executes, and only
 for entities that are still exposed to voice assistants and not in a security
@@ -35,6 +39,7 @@ from homeassistant.const import (
     ATTR_DEVICE_CLASS,
     ATTR_SUPPORTED_FEATURES,
     ATTR_UNIT_OF_MEASUREMENT,
+    EVENT_STATE_CHANGED,
     STATE_ON,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
@@ -68,7 +73,13 @@ SERVICE_TIMEOUT_SECONDS = 4
 RECONNECT_MAX_SECONDS = 60
 # Light colour modes that take an rgb_color.
 COLOR_MODES = {ColorMode.HS, ColorMode.XY, ColorMode.RGB, ColorMode.RGBW, ColorMode.RGBWW}
+# Light colour modes without a brightness.
+PLAIN_LIGHT_MODES = {"onoff", "unknown"}
 REGISTRY_DEBOUNCE_SECONDS = 1.0
+# State changes are collected this long, counted from the first one.
+STATES_DEBOUNCE_SECONDS = 0.5
+# What this component can do, told in every registry.
+FEATURES = ["states"]
 # Close codes of the voice backend: the token is no longer valid (expired
 # after its hour, or revoked) / the account unlinked this hub.
 CLOSE_TOKEN_INVALID = 4401
@@ -86,6 +97,13 @@ class ChannelClient:
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._unsubs: list = []
         self._resend: asyncio.TimerHandle | None = None
+        # What the backend last heard, by entity: filled by a registry, so
+        # nothing is sent before the first one of a connection.
+        self._known: dict[str, dict[str, Any]] = {}
+        # Battery sensor -> its vacuum: the sensor itself is never sent.
+        self._battery_of: dict[str, str] = {}
+        self._changed: set[str] = set()
+        self._states_timer: asyncio.TimerHandle | None = None
 
     async def run(self) -> None:
         """Connect, serve, reconnect with backoff — until cancelled."""
@@ -132,6 +150,7 @@ class ChannelClient:
                     _LOGGER.exception("Channel failed; reconnecting")
                 finally:
                     self._ws = None
+                    self._forget_states()
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, RECONNECT_MAX_SECONDS)
         finally:
@@ -202,6 +221,8 @@ class ChannelClient:
                         domain, service, {"entity_id": entity_id, **(data or {})}, blocking=True
                     )
                 result["ok"] = True
+                if (after := self.hass.states.get(entity_id)) is not None:
+                    result["state"] = after.state
             except TimeoutError:
                 result["error"] = "timeout"
             except Exception as err:  # noqa: BLE001 — any service failure is reported back
@@ -268,30 +289,33 @@ class ChannelClient:
 
     def _read_vacuum_battery(self, entity_id: str, state: Any) -> int | None:
         """Resolve vacuum battery percent (0..100) from device sensor or legacy attribute."""
-        entities = er.async_get(self.hass)
-        entry = entities.async_get(entity_id)
-        if entry is not None and entry.device_id:
-            for candidate in er.async_entries_for_device(
-                entities, entry.device_id, include_disabled_entities=False
-            ):
-                if candidate.disabled_by is not None:
-                    continue
-                is_sensor = getattr(candidate, "domain", None) == "sensor" or candidate.entity_id.startswith(
-                    "sensor."
-                )
-                if not is_sensor:
-                    continue
-                sensor_state = self.hass.states.get(candidate.entity_id)
-                device_class = candidate.device_class or candidate.original_device_class
-                if device_class is None and sensor_state is not None:
-                    device_class = (sensor_state.attributes or {}).get(ATTR_DEVICE_CLASS)
-                if device_class != "battery" or sensor_state is None:
-                    continue
-                parsed = _parse_battery_percent(sensor_state.state)
-                if parsed is not None:
-                    return parsed
+        for sensor_id in self._battery_sensors(entity_id):
+            sensor_state = self.hass.states.get(sensor_id)
+            parsed = _parse_battery_percent(sensor_state.state) if sensor_state is not None else None
+            if parsed is not None:
+                return parsed
         attrs = state.attributes or {}
         return _parse_battery_percent(attrs.get("battery_level"))
+
+    def _battery_sensors(self, entity_id: str) -> list[str]:
+        """Enabled battery sensors on the vacuum's own device."""
+        entities = er.async_get(self.hass)
+        entry = entities.async_get(entity_id)
+        if entry is None or not entry.device_id:
+            return []
+        found = []
+        for candidate in er.async_entries_for_device(entities, entry.device_id, include_disabled_entities=False):
+            if candidate.disabled_by is not None:
+                continue
+            is_sensor = getattr(candidate, "domain", None) == "sensor" or candidate.entity_id.startswith("sensor.")
+            if not is_sensor:
+                continue
+            device_class = candidate.device_class or candidate.original_device_class
+            if device_class is None and (sensor_state := self.hass.states.get(candidate.entity_id)) is not None:
+                device_class = (sensor_state.attributes or {}).get(ATTR_DEVICE_CLASS)
+            if device_class == "battery":
+                found.append(candidate.entity_id)
+        return found
 
     @callback
     def registry(self) -> dict[str, Any]:
@@ -349,15 +373,18 @@ class ChannelClient:
                 modes = attrs.get(ATTR_SUPPORTED_COLOR_MODES) or []
                 item["color"] = any(mode in COLOR_MODES for mode in modes)
                 item["color_temp"] = ColorMode.COLOR_TEMP in modes
+                item["brightness"] = any(mode not in PLAIN_LIGHT_MODES for mode in modes)
             elif domain in READ_DOMAINS:
                 item["device_class"] = attrs.get(ATTR_DEVICE_CLASS) or ""
                 item["unit"] = attrs.get(ATTR_UNIT_OF_MEASUREMENT) or ""
             elif domain == "vacuum":
+                item["battery"] = self._read_vacuum_battery(state.entity_id, state)
                 item["capabilities"] = _vacuum_capabilities(state)
                 item["cleanable_area_ids"] = _vacuum_cleanable_area_ids(entry, areas_reg)
             appliances.append(item)
         return {
             "type": "registry",
+            "features": list(FEATURES),
             "appliances": appliances,
             "areas": areas,
             "floors": floors,
@@ -367,6 +394,13 @@ class ChannelClient:
         if self._ws is None or self._ws.closed:
             return
         payload = self.registry()
+        # Before the send: a change during it must not be lost.
+        self._known = {item["entity_id"]: _known_state(item) for item in payload["appliances"]}
+        self._battery_of = {
+            sensor_id: entity_id
+            for entity_id in self._known if entity_id.startswith("vacuum.")
+            for sensor_id in self._battery_sensors(entity_id)
+        }
         await self._ws.send_json(payload)
         _LOGGER.debug(
             "Sent registry with %d appliances, %d areas, %d floors",
@@ -374,6 +408,52 @@ class ChannelClient:
             len(payload["areas"]),
             len(payload["floors"]),
         )
+
+    @callback
+    def _state_changed(self, event: Any) -> None:
+        """Every state change of the home comes here: drop the others fast."""
+        entity_id = event.data["entity_id"]
+        entity_id = self._battery_of.get(entity_id, entity_id)
+        if entity_id not in self._known:
+            return
+        self._changed.add(entity_id)
+        if self._states_timer is None:
+            self._states_timer = self.hass.loop.call_later(
+                STATES_DEBOUNCE_SECONDS,
+                lambda: self.hass.async_create_task(self._send_states()),
+            )
+
+    async def _send_states(self) -> None:
+        """What changed since the backend last heard; attributes alone do not count."""
+        self._states_timer = None
+        changed, self._changed = self._changed, set()
+        if self._ws is None or self._ws.closed:
+            return
+        states = []
+        for entity_id in sorted(changed & self._known.keys()):
+            state = self.hass.states.get(entity_id)
+            now: dict[str, Any] = {"state": state.state if state is not None else STATE_UNAVAILABLE}
+            if entity_id.startswith("vacuum."):
+                now["battery"] = self._read_vacuum_battery(entity_id, state) if state is not None else None
+            if now != self._known[entity_id]:
+                self._known[entity_id] = now
+                states.append({"entity_id": entity_id, **now})
+        if not states:
+            return
+        try:
+            await self._ws.send_json({"type": "states", "states": states})
+        except (aiohttp.ClientError, ConnectionError) as err:
+            # The channel is closing; the next connection starts with a registry.
+            _LOGGER.debug("States not sent: %s", err)
+
+    @callback
+    def _forget_states(self) -> None:
+        self._known = {}
+        self._battery_of = {}
+        self._changed = set()
+        if self._states_timer is not None:
+            self._states_timer.cancel()
+            self._states_timer = None
 
     @callback
     def _schedule_resend(self, *_: Any) -> None:
@@ -394,6 +474,7 @@ class ChannelClient:
             bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, self._schedule_resend),
             bus.async_listen(ar.EVENT_AREA_REGISTRY_UPDATED, self._schedule_resend),
             bus.async_listen(fr.EVENT_FLOOR_REGISTRY_UPDATED, self._schedule_resend),
+            bus.async_listen(EVENT_STATE_CHANGED, self._state_changed),
         ]
 
     @callback
@@ -404,6 +485,12 @@ class ChannelClient:
         if self._resend is not None:
             self._resend.cancel()
             self._resend = None
+        self._forget_states()
+
+
+def _known_state(item: Mapping[str, Any]) -> dict[str, Any]:
+    """The live part of a registry item, as `states` sends it."""
+    return {key: item[key] for key in ("state", "battery") if key in item}
 
 
 def _vacuum_capabilities(state: Any) -> list[str]:

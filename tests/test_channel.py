@@ -80,6 +80,7 @@ def _install_ha_stubs() -> None:
     const.ATTR_DEVICE_CLASS = "device_class"
     const.ATTR_SUPPORTED_FEATURES = "supported_features"
     const.ATTR_UNIT_OF_MEASUREMENT = "unit_of_measurement"
+    const.EVENT_STATE_CHANGED = "state_changed"
     const.STATE_ON = "on"
     const.STATE_UNAVAILABLE = "unavailable"
     const.STATE_UNKNOWN = "unknown"
@@ -940,7 +941,7 @@ class TestCallService(unittest.IsolatedAsyncioTestCase):
                     "data": {"extra": "ignored"},
                 }
             )
-            self.assertEqual(res, {"id": svc, "ok": True})
+            self.assertEqual(res, {"id": svc, "ok": True, "state": "error"})
 
         self.assertEqual(
             hass.services.calls,
@@ -964,7 +965,7 @@ class TestCallService(unittest.IsolatedAsyncioTestCase):
                 "data": {"cleaning_area_id": ["kitchen", "hall"], "unexpected": 123},
             }
         )
-        self.assertEqual(res, {"id": "ca1", "ok": True})
+        self.assertEqual(res, {"id": "ca1", "ok": True, "state": "docked"})
         self.assertEqual(
             hass.services.calls,
             [("vacuum", "clean_area", {"entity_id": "vacuum.x20", "cleaning_area_id": ["kitchen", "hall"]}, True)],
@@ -1098,7 +1099,7 @@ class TestCallService(unittest.IsolatedAsyncioTestCase):
                 "data": {"rgb_color": [255, 128, 0], "ignored": True},
             }
         )
-        self.assertEqual(res_on, {"id": "s2", "ok": True})
+        self.assertEqual(res_on, {"id": "s2", "ok": True, "state": "on"})
         self.assertEqual(
             hass.services.calls[-1],
             ("light", "turn_on", {"entity_id": "light.living", "rgb_color": [255, 128, 0]}, True),
@@ -1116,7 +1117,7 @@ class TestCallService(unittest.IsolatedAsyncioTestCase):
                 "only_if_on": True,
             }
         )
-        self.assertEqual(res_vac_docked, {"id": "v_docked", "ok": True})
+        self.assertEqual(res_vac_docked, {"id": "v_docked", "ok": True, "state": "docked"})
         self.assertEqual(hass_docked.services.calls, [("vacuum", "start", {"entity_id": "vacuum.x20"}, True)])
 
         hass_cleaning = self._setup_vacuum_hass(state_val="cleaning")
@@ -1130,7 +1131,7 @@ class TestCallService(unittest.IsolatedAsyncioTestCase):
                 "only_if_on": True,
             }
         )
-        self.assertEqual(res_vac_cleaning, {"id": "v_cleaning", "ok": True})
+        self.assertEqual(res_vac_cleaning, {"id": "v_cleaning", "ok": True, "state": "cleaning"})
         self.assertEqual(hass_cleaning.services.calls, [("vacuum", "stop", {"entity_id": "vacuum.x20"}, True)])
 
         hass_unavail = self._setup_vacuum_hass(state_val="unavailable")
@@ -1243,6 +1244,143 @@ class TestCallService(unittest.IsolatedAsyncioTestCase):
             {"id": "no_entry", "ok": False, "error": "area_mapping_empty"},
         )
         self.assertEqual(hass.services.calls, [])
+
+
+class TestLiveStates(unittest.IsolatedAsyncioTestCase):
+    """ADR-0036 contract §1: features, brightness, battery and `states`."""
+
+    def setUp(self) -> None:
+        self._debounce = channel.STATES_DEBOUNCE_SECONDS
+        channel.STATES_DEBOUNCE_SECONDS = 0.02
+
+    def tearDown(self) -> None:
+        channel.STATES_DEBOUNCE_SECONDS = self._debounce
+
+    def _hass(self) -> FakeHass:
+        return FakeHass(
+            states=[
+                FakeState("light.lamp", "off", attributes={"supported_color_modes": [ColorMode.RGB]}),
+                FakeState("light.dim", "off", attributes={"supported_color_modes": ["brightness"]}),
+                FakeState("light.plain", "off", attributes={"supported_color_modes": ["onoff"]}),
+                FakeState("light.hidden", "off"),
+                FakeState("vacuum.x20", "docked"),
+                FakeState("sensor.x20_battery", "100"),
+            ],
+            entities=[
+                er.RegistryEntry("vacuum.x20", device_id="d1"),
+                er.RegistryEntry("sensor.x20_battery", device_id="d1", entity_category="diagnostic",
+                                 original_device_class="battery"),
+            ],
+            exposed={"light.lamp", "light.dim", "light.plain", "vacuum.x20"},
+        )
+
+    def _change(self, hass: FakeHass, entity_id: str, state: str | None, **attributes: Any) -> None:
+        if state is None:
+            hass.states._states.pop(entity_id)  # noqa: SLF001
+        else:
+            hass.states._states[entity_id] = FakeState(entity_id, state, attributes=attributes)  # noqa: SLF001
+        for listener in list(hass.bus.listeners.get("state_changed", [])):
+            listener(types.SimpleNamespace(data={"entity_id": entity_id}))
+
+    async def _connected(self, hass: FakeHass) -> tuple[ChannelClient, FakeWebSocket]:
+        client = _make_client(hass)
+        ws = FakeWebSocket()
+        client._ws = ws  # type: ignore[assignment]  # noqa: SLF001
+        client._listen_for_changes()  # noqa: SLF001
+        await client._send_registry()  # noqa: SLF001
+        return client, ws
+
+    def test_registry_tells_features_brightness_and_battery(self) -> None:
+        payload = _make_client(self._hass()).registry()
+        self.assertEqual(payload["features"], ["states"])
+        items = {a["entity_id"]: a for a in payload["appliances"]}
+        self.assertTrue(items["light.lamp"]["brightness"])
+        self.assertTrue(items["light.dim"]["brightness"])
+        self.assertFalse(items["light.plain"]["brightness"])
+        self.assertEqual(items["vacuum.x20"]["battery"], 100)
+        self.assertNotIn("sensor.x20_battery", items)
+
+    async def test_changes_go_out_together_with_the_last_value(self) -> None:
+        hass = self._hass()
+        _, ws = await self._connected(hass)
+        self._change(hass, "light.lamp", "on")
+        self._change(hass, "light.lamp", "off")
+        self._change(hass, "light.lamp", "on")
+        self._change(hass, "light.dim", "on")
+        await asyncio.sleep(0.06)
+        self.assertEqual(ws.sent[1:], [{"type": "states", "states": [
+            {"entity_id": "light.dim", "state": "on"},
+            {"entity_id": "light.lamp", "state": "on"},
+        ]}])
+
+    async def test_steady_changes_do_not_push_the_send_back(self) -> None:
+        hass = self._hass()
+        _, ws = await self._connected(hass)
+        for i in range(12):
+            self._change(hass, "sensor.x20_battery", str(99 - i))
+            await asyncio.sleep(0.01)
+        self.assertGreater(len(ws.sent), 1)
+
+    async def test_silent_cases(self) -> None:
+        hass = self._hass()
+        _, ws = await self._connected(hass)
+        self._change(hass, "light.lamp", "off", brightness=10)  # attributes only
+        self._change(hass, "light.dim", "on")
+        self._change(hass, "light.dim", "off")  # and back
+        self._change(hass, "light.hidden", "on")  # not exposed
+        self._change(hass, "sensor.unrelated", "5")
+        await asyncio.sleep(0.06)
+        self.assertEqual(len(ws.sent), 1)
+
+    async def test_battery_sensor_speaks_for_its_vacuum(self) -> None:
+        hass = self._hass()
+        _, ws = await self._connected(hass)
+        self._change(hass, "sensor.x20_battery", "97")
+        await asyncio.sleep(0.06)
+        self.assertEqual(ws.sent[1:], [{"type": "states", "states": [
+            {"entity_id": "vacuum.x20", "state": "docked", "battery": 97},
+        ]}])
+
+    async def test_vanished_entity_is_unavailable(self) -> None:
+        hass = self._hass()
+        _, ws = await self._connected(hass)
+        self._change(hass, "light.lamp", None)
+        await asyncio.sleep(0.06)
+        self.assertEqual(ws.sent[1]["states"], [{"entity_id": "light.lamp", "state": "unavailable"}])
+
+    async def test_nothing_before_the_registry_or_after_the_channel(self) -> None:
+        hass = self._hass()
+        client = _make_client(hass)
+        ws = FakeWebSocket()
+        client._ws = ws  # type: ignore[assignment]  # noqa: SLF001
+        client._listen_for_changes()  # noqa: SLF001
+        self._change(hass, "light.lamp", "on")
+        await asyncio.sleep(0.06)
+        self.assertEqual(ws.sent, [])
+        await client._send_registry()  # noqa: SLF001
+        self._change(hass, "light.lamp", "off")
+        client._stop_listening()  # noqa: SLF001
+        await asyncio.sleep(0.06)
+        self.assertEqual(len(ws.sent), 1)
+        self.assertEqual(hass.bus.listeners["state_changed"], [])
+
+    async def test_change_during_the_registry_send_is_not_lost(self) -> None:
+        hass = self._hass()
+        test = self
+
+        class SlowSocket(FakeWebSocket):
+            async def send_json(self, data: dict[str, Any]) -> None:
+                if data["type"] == "registry":
+                    test._change(hass, "light.lamp", "on")
+                await super().send_json(data)
+
+        client = _make_client(hass)
+        ws = SlowSocket()
+        client._ws = ws  # type: ignore[assignment]  # noqa: SLF001
+        client._listen_for_changes()  # noqa: SLF001
+        await client._send_registry()  # noqa: SLF001
+        await asyncio.sleep(0.06)
+        self.assertEqual(ws.sent[1]["states"], [{"entity_id": "light.lamp", "state": "on"}])
 
 
 if __name__ == "__main__":
