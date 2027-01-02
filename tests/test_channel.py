@@ -1451,7 +1451,7 @@ class TestClimate(unittest.IsolatedAsyncioTestCase):
             entities=[
                 er.RegistryEntry("climate.ac", device_id="dev"), er.RegistryEntry("climate.radiator", device_id="other"),
                 *(er.RegistryEntry(e, device_id="dev", original_name=n) for e, n in parts),
-                er.RegistryEntry("sensor.ac_temp", device_id="dev"), er.RegistryEntry("switch.coffee", device_id="other"),
+                er.RegistryEntry("sensor.ac_temp", device_id="dev", original_name="Room temperature"), er.RegistryEntry("switch.coffee", device_id="other"),
             ],
             devices=[dr.DeviceEntry("dev", "living", name="Living AC"), dr.DeviceEntry("other")],
             areas=[ar.AreaEntry("living", "Living room")],
@@ -1480,8 +1480,26 @@ class TestClimate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             {e: (i["parent"], i["part_name"]) for e, i in items.items() if "parent" in i},
             {"switch.ac_jet": ("climate.ac", "Jet mode"), "switch.ac_ion": ("climate.ac", "Ionizer"),
-             "light.ac_screen": ("climate.ac", "Living AC screen")},
+             "light.ac_screen": ("climate.ac", "Living AC screen"), "sensor.ac_temp": ("climate.ac", "Room temperature")},
         )
+
+    def test_only_the_room_thermometer_is_a_part(self) -> None:
+        hass = self._hass()
+        for entity_id, name, kind in (
+            ("sensor.ac_out", "Outdoor temperature", "temperature"), ("sensor.ac_hum", "Humidity", "humidity"),
+            ("sensor.ac_street", "Температура на улице", "temperature"),
+        ):
+            hass.states._states[entity_id] = FakeState(entity_id, "5", name=name, attributes={"device_class": kind})
+            hass._entities._entries[entity_id] = er.RegistryEntry(entity_id, device_id="dev", original_name=name)
+            hass._exposed.add(entity_id)
+        # A thermometer of another device, in the same room.
+        hass.states._states["sensor.own"] = FakeState("sensor.own", "21", attributes={"device_class": "temperature"})
+        hass._entities._entries["sensor.own"] = er.RegistryEntry("sensor.own", device_id="other")
+        hass._exposed.add("sensor.own")
+        items = self._items(hass)
+        for entity_id in ("sensor.ac_out", "sensor.ac_hum", "sensor.ac_street", "sensor.own"):
+            self.assertNotIn("parent", items[entity_id], entity_id)
+        self.assertEqual(items["sensor.ac_temp"]["parent"], "climate.ac")
 
     def test_odd_values(self) -> None:
         ac = self._items(self._hass(temperature=float("nan"), current_temperature="24", target_temp_step=None,
