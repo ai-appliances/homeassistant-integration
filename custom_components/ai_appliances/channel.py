@@ -83,7 +83,7 @@ from .const import (
     VACUUM_CAPABILITY_FEATURES,
 )
 from .oauth import ChannelAuthRevoked, OAuthChannelAuth, StaticChannelAuth
-from .strips import InvalidStripData, Strip, find_strip, set_calls, strip_abilities, strip_now, switch_calls
+from .strips import InvalidStripData, MainNotExposed, Strip, find_strip, set_calls, strip_abilities, strip_now, switch_calls
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -289,6 +289,8 @@ class ChannelClient:
                 calls = switch_calls(self.hass, strip, service, _light_data(command.get("data")).get("brightness_pct"))
         except InvalidStripData:
             return {**result, "error": "invalid_data"}
+        except MainNotExposed:
+            return {**result, "error": "not_exposed"}
         try:
             async with asyncio.timeout(SERVICE_TIMEOUT_SECONDS):
                 for domain, name, data in calls:

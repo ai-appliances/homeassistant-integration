@@ -9,7 +9,9 @@ by unique id, which does not depend on the language or on renaming:
 
 The palette, the speed and the microphone are settings of a light the user
 exposed, so they are read and changed although not exposed themselves. A
-segment whose light is not exposed is neither shown nor touched.
+segment whose light is not exposed is neither shown nor touched. The main light
+acts on every segment, so it is used only when it is exposed itself or when all
+the segments are.
 """
 
 from __future__ import annotations
@@ -35,6 +37,10 @@ class InvalidStripData(Exception):
     """The command does not fit this strip; nothing was changed."""
 
 
+class MainNotExposed(Exception):
+    """The controller is off, and its main light is not ours to turn on."""
+
+
 @dataclass(frozen=True)
 class Segment:
     id: int
@@ -52,6 +58,7 @@ class Strip:
     audio: str | None
     segments: tuple[Segment, ...]
     lights: tuple[str, ...]
+    main_allowed: bool
 
     @property
     def entity_id(self) -> str:
@@ -86,6 +93,7 @@ def find_strip(hass: HomeAssistant, entity_id: str, exposed: Callable[[str], boo
 
     main = audio = None
     segments, lights = [], []
+    all_shown = True
     for (domain, unique_id), e in entries.items():
         if domain != "light":
             continue
@@ -96,6 +104,7 @@ def find_strip(hass: HomeAssistant, entity_id: str, exposed: Callable[[str], boo
             continue
         mac, number = match["mac"], match["segment"]
         main, audio = other("light", mac), other("switch", f"{mac}_audio_reactive")
+        all_shown = all_shown and shown
         if shown:
             segments.append(Segment(
                 int(number), e.entity_id, other("select", f"{mac}_palette_{number}"), other("number", f"{mac}_speed_{number}"),
@@ -103,7 +112,7 @@ def find_strip(hass: HomeAssistant, entity_id: str, exposed: Callable[[str], boo
     if not segments:
         return None
     segments.sort(key=lambda s: s.id)
-    return Strip(entry.device_id, main, audio, tuple(segments), tuple(sorted(lights)))
+    return Strip(entry.device_id, main, audio, tuple(segments), tuple(sorted(lights)), all_shown or main in lights)
 
 
 # --- what it is and what it shows ---------------------------------------------
@@ -153,7 +162,7 @@ def strip_now(hass: HomeAssistant, strip: Strip) -> dict[str, Any]:
         state = STATE_UNAVAILABLE
     else:
         state = STATE_ON if lit and (main is None or main.state == STATE_ON) else STATE_OFF
-    source = main if main is not None else _available(hass, alive[0].light) if alive else None
+    source = main if main is not None and strip.main_allowed else _available(hass, alive[0].light) if alive else None
     return {
         "state": state,
         "brightness_pct": _brightness(source),
@@ -207,6 +216,17 @@ def _byte_of(raw: Any) -> int | None:
 
 # --- commands -------------------------------------------------------------------
 
+def _main_to_use(hass: HomeAssistant, strip: Strip, *, turning_on: bool) -> str | None:
+    """The main light if there is one we may use. Nothing lights up while it is
+    off, so a strip that needs it on and may not have it is refused."""
+    main = _available(hass, strip.main)
+    if main is None or strip.main_allowed:
+        return strip.main if main is not None else None
+    if turning_on and main.state != STATE_ON:
+        raise MainNotExposed
+    return None
+
+
 # (domain, service, data), in the order to call them.
 Calls = list[tuple[str, str, dict[str, Any]]]
 
@@ -215,7 +235,7 @@ def switch_calls(hass: HomeAssistant, strip: Strip, service: str, brightness_pct
     """Calls that turn the whole strip on or off, or dim it."""
     alive = _alive(hass, strip)
     lights = [s.light for s in alive]
-    main = strip.main if _available(hass, strip.main) is not None else None
+    main = _main_to_use(hass, strip, turning_on=service != "turn_off")
     if service == "turn_off":
         return [("light", "turn_off", {"entity_id": main or lights})]
     level = {} if brightness_pct is None else {"brightness_pct": brightness_pct}
@@ -272,9 +292,9 @@ def set_calls(hass: HomeAssistant, strip: Strip, raw: Any) -> Calls:
     lights = [s.light for s in segments if look or _available(hass, s.light).state != STATE_ON]
     if lights:
         calls.append(("light", "turn_on", {"entity_id": lights, **look}))
-    main = _available(hass, strip.main)
-    if main is not None and main.state != STATE_ON:
-        calls.append(("light", "turn_on", {"entity_id": strip.main}))
+    main = _main_to_use(hass, strip, turning_on=True)
+    if main is not None and hass.states.get(main).state != STATE_ON:
+        calls.append(("light", "turn_on", {"entity_id": main}))
     return calls
 
 

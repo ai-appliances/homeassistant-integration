@@ -205,6 +205,28 @@ class TestStripCommands(unittest.IsolatedAsyncioTestCase):
             ("light", "turn_on", {"entity_id": "light.main"}),
         ])
 
+    async def test_an_unexposed_main_light_is_not_used_when_a_segment_is_hidden(self) -> None:
+        hass = _hass(exposed={"light.part_1"})
+        one = {"entity_id": ["light.part_1"]}
+        for service, data in (("turn_off", None), ("turn_on", {"brightness_pct": 30}), ("set_strip", {"effect": "Solid"})):
+            self.assertTrue((await _call(hass, service, "light.part_1", data=data))["ok"])
+        self.assertEqual(_calls(hass), [
+            ("light", "turn_off", one),
+            ("light", "turn_on", {**one, "brightness_pct": 30}),
+            ("light", "turn_on", {**one, "effect": "Solid"}),
+        ])
+        self.assertEqual(_make_client(hass).registry()["appliances"][0]["strip"]["brightness_pct"], 100)
+
+        hass = _hass(on=False, exposed={"light.part_1"})
+        for service, data in (("turn_on", None), ("set_strip", {"effect": "Solid"})):
+            self.assertEqual((await _call(hass, service, "light.part_1", data=data))["error"], "not_exposed")
+        self.assertEqual(hass.services.calls, [])
+
+    async def test_an_unexposed_main_light_is_used_when_all_segments_are_exposed(self) -> None:
+        hass = _hass(2, exposed={"light.part_0", "light.part_1"})
+        await _call(hass, "turn_off")
+        self.assertEqual(_calls(hass), [("light", "turn_off", {"entity_id": "light.main"})])
+
     async def test_one_segment_without_a_main_light(self) -> None:
         hass = _hass(1)
         await _call(hass, "turn_on", data={"brightness_pct": 30})
