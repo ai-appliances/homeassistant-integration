@@ -1,7 +1,7 @@
 {
   "domain": "ai_appliances",
   "name": "AI Appliances",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "documentation": "https://github.com/ai-appliances/homeassistant-integration",
   "issue_tracker": "https://github.com/ai-appliances/homeassistant-integration/issues",
   "codeowners": [

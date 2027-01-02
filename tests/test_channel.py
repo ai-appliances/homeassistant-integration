@@ -79,12 +79,47 @@ def _install_ha_stubs() -> None:
     const = types.ModuleType("homeassistant.const")
     const.ATTR_DEVICE_CLASS = "device_class"
     const.ATTR_SUPPORTED_FEATURES = "supported_features"
+    const.ATTR_TEMPERATURE = "temperature"
     const.ATTR_UNIT_OF_MEASUREMENT = "unit_of_measurement"
     const.EVENT_STATE_CHANGED = "state_changed"
     const.STATE_ON = "on"
     const.STATE_UNAVAILABLE = "unavailable"
     const.STATE_UNKNOWN = "unknown"
+
+    class UnitOfTemperature(StrEnum):
+        CELSIUS = "°C"
+        FAHRENHEIT = "°F"
+
+    const.UnitOfTemperature = UnitOfTemperature
     sys.modules["homeassistant.const"] = const
+
+    # homeassistant.components.climate (exact HA 2026.10.4 values)
+    climate = types.ModuleType("homeassistant.components.climate")
+    climate.ATTR_CURRENT_TEMPERATURE = "current_temperature"
+    climate.ATTR_HVAC_MODE = "hvac_mode"
+    climate.ATTR_HVAC_MODES = "hvac_modes"
+    climate.ATTR_MAX_TEMP = "max_temp"
+    climate.ATTR_MIN_TEMP = "min_temp"
+    climate.ATTR_TARGET_TEMP_STEP = "target_temp_step"
+
+    class ClimateEntityFeature(IntFlag):
+        TARGET_TEMPERATURE = 1
+        TURN_OFF = 128
+        TURN_ON = 256
+
+    class HVACMode(StrEnum):
+        OFF = "off"
+        HEAT = "heat"
+        COOL = "cool"
+        HEAT_COOL = "heat_cool"
+        AUTO = "auto"
+        DRY = "dry"
+        FAN_ONLY = "fan_only"
+
+    climate.ClimateEntityFeature = ClimateEntityFeature
+    climate.HVACMode = HVACMode
+    sys.modules["homeassistant.components.climate"] = climate
+    ha_components.climate = climate
 
     # homeassistant.exceptions
     exc = types.ModuleType("homeassistant.exceptions")
@@ -217,6 +252,8 @@ def _install_ha_stubs() -> None:
     class DeviceEntry:
         id: str
         area_id: str | None = None
+        name: str | None = None
+        name_by_user: str | None = None
 
     class DeviceRegistry:
         def __init__(self, devices: list[DeviceEntry] | None = None) -> None:
@@ -247,6 +284,7 @@ def _install_ha_stubs() -> None:
         disabled_by: str | None = None
         device_class: str | None = None
         original_device_class: str | None = None
+        original_name: str | None = None
         options: dict[str, Any] = field(default_factory=dict)
 
         def __post_init__(self) -> None:
@@ -412,6 +450,7 @@ class FakeHass:
         self.services = FakeServices()
         self.bus = FakeBus()
         self.data: dict[str, Any] = {}
+        self.config = types.SimpleNamespace(units=types.SimpleNamespace(temperature_unit="°C"))
         self._entities = er.EntityRegistry(entities)
         self._devices = dr.DeviceRegistry(devices)
         self._areas = ar.AreaRegistry(areas)
@@ -442,7 +481,7 @@ def _make_client(hass: FakeHass) -> ChannelClient:
 
 class TestConstants(unittest.TestCase):
     def test_domains_and_allowed_services(self) -> None:
-        self.assertEqual(CONTROL_DOMAINS, {"light", "switch", "fan", "vacuum"})
+        self.assertEqual(CONTROL_DOMAINS, {"light", "switch", "fan", "vacuum", "climate"})
         self.assertEqual(ALLOWED_SERVICES["light"], frozenset({"turn_on", "turn_off"}))
         self.assertEqual(ALLOWED_SERVICES["switch"], frozenset({"turn_on", "turn_off"}))
         self.assertEqual(ALLOWED_SERVICES["fan"], frozenset({"turn_on", "turn_off"}))
@@ -1292,7 +1331,7 @@ class TestLiveStates(unittest.IsolatedAsyncioTestCase):
 
     def test_registry_tells_features_brightness_and_battery(self) -> None:
         payload = _make_client(self._hass()).registry()
-        self.assertEqual(payload["features"], ["states"])
+        self.assertEqual(payload["features"], ["states", "climate"])
         items = {a["entity_id"]: a for a in payload["appliances"]}
         self.assertTrue(items["light.lamp"]["brightness"])
         self.assertTrue(items["light.dim"]["brightness"])
@@ -1381,6 +1420,169 @@ class TestLiveStates(unittest.IsolatedAsyncioTestCase):
         await client._send_registry()  # noqa: SLF001
         await asyncio.sleep(0.06)
         self.assertEqual(ws.sent[1]["states"], [{"entity_id": "light.lamp", "state": "on"}])
+
+
+class TestClimate(unittest.IsolatedAsyncioTestCase):
+    """ADR-0037 contract §1: air conditioners, their parts, states and services."""
+
+    ALL = 1 | 128 | 256  # target temperature, turn off, turn on
+
+    def _hass(self, **more: Any) -> FakeHass:
+        attrs = {
+            "hvac_modes": ["off", "heat", "dry", "cool", "fan_only", "heat_cool"], "supported_features": self.ALL,
+            "min_temp": 16, "max_temp": 30, "target_temp_step": 1, "temperature": 22, "current_temperature": 24.5,
+            **more,
+        }
+        parts = [("switch.ac_jet", "Jet mode"), ("switch.ac_ion", "Living AC Ionizer"), ("light.ac_screen", None)]
+        return FakeHass(
+            states=[
+                FakeState("climate.ac", "off", name="Living AC", attributes=attrs),
+                FakeState("climate.radiator", "heat", attributes={"hvac_modes": ["off", "heat"], "supported_features": 1}),
+                FakeState("climate.broken", "off", attributes={"hvac_modes": None}),
+                *(FakeState(e, "off", name=f"Living AC {n or 'screen'}") for e, n in parts),
+                FakeState("sensor.ac_temp", "24", attributes={"device_class": "temperature"}),
+                FakeState("switch.coffee", "off"),
+            ],
+            entities=[
+                er.RegistryEntry("climate.ac", device_id="dev"), er.RegistryEntry("climate.radiator", device_id="other"),
+                *(er.RegistryEntry(e, device_id="dev", original_name=n) for e, n in parts),
+                er.RegistryEntry("sensor.ac_temp", device_id="dev"), er.RegistryEntry("switch.coffee", device_id="other"),
+            ],
+            devices=[dr.DeviceEntry("dev", "living", name="Living AC"), dr.DeviceEntry("other")],
+            areas=[ar.AreaEntry("living", "Living room")],
+            exposed={"climate.ac", "climate.radiator", "climate.broken", "switch.coffee", "sensor.ac_temp", *(e for e, _ in parts)},
+        )
+
+    def _items(self, hass: FakeHass) -> dict[str, dict[str, Any]]:
+        return {i["entity_id"]: i for i in _make_client(hass).registry()["appliances"]}
+
+    async def _call(self, hass: FakeHass, service: str, entity_id: str = "climate.ac", **data: Any) -> dict[str, Any]:
+        result = await _make_client(hass)._execute({
+            "id": "1", "type": "call_service", "domain": "climate", "service": service, "entity_id": entity_id, "data": data,
+        })
+        result.pop("id")
+        return result
+
+    def test_registry(self) -> None:
+        items = self._items(self._hass())
+        self.assertEqual(items["climate.ac"], {
+            "entity_id": "climate.ac", "name": "Living AC", "aliases": [], "area_id": "living", "area": "Living room",
+            "floor": "", "state": "off", "modes": ["heat", "dry", "cool", "fan_only", "heat_cool"], "turn_on": True,
+            "min_temp": 16.0, "max_temp": 30.0, "temp_step": 1.0, "target_temp": 22.0, "current_temp": 24.5,
+        })
+        self.assertNotIn("climate.radiator", items)
+        self.assertNotIn("climate.broken", items)
+        self.assertEqual(
+            {e: (i["parent"], i["part_name"]) for e, i in items.items() if "parent" in i},
+            {"switch.ac_jet": ("climate.ac", "Jet mode"), "switch.ac_ion": ("climate.ac", "Ionizer"),
+             "light.ac_screen": ("climate.ac", "Living AC screen")},
+        )
+
+    def test_odd_values(self) -> None:
+        ac = self._items(self._hass(temperature=float("nan"), current_temperature="24", target_temp_step=None,
+                                    supported_features=1))["climate.ac"]
+        self.assertEqual((ac["target_temp"], ac["current_temp"], ac["temp_step"], ac["turn_on"]), (None, None, 1.0, False))
+        # Two temperatures at once (heat_cool) are not one.
+        self.assertIsNone(self._items(self._hass(supported_features=2))["climate.ac"]["target_temp"])
+
+    def test_who_is_left_out(self) -> None:
+        hass = self._hass()
+        hass.config.units.temperature_unit = "°F"
+        items = self._items(hass)
+        self.assertNotIn("climate.ac", items)
+        self.assertNotIn("parent", items["switch.ac_jet"])
+        # Two air conditioners on one device: nobody knows whose switch it is.
+        hass = self._hass()
+        hass.states._states["climate.two"] = FakeState("climate.two", "off", attributes={"hvac_modes": ["cool"]})
+        hass._entities._entries["climate.two"] = er.RegistryEntry("climate.two", device_id="dev")
+        hass._exposed.add("climate.two")
+        self.assertNotIn("parent", self._items(hass)["switch.ac_jet"])
+        # An air conditioner that is not exposed keeps nothing from its switches.
+        hass = self._hass()
+        hass._exposed.discard("climate.ac")
+        self.assertNotIn("parent", self._items(hass)["switch.ac_jet"])
+
+    async def test_services(self) -> None:
+        for service, data, called in (
+            ("turn_on", {"hvac_mode": "heat"}, ("turn_on", {})),
+            ("turn_off", {}, ("turn_off", {})),
+            ("set_hvac_mode", {"hvac_mode": "heat", "x": 1}, ("set_hvac_mode", {"hvac_mode": "heat"})),
+            ("set_temperature", {"temperature": 30, "hvac_mode": "heat"}, ("set_temperature", {"temperature": 30.0})),
+        ):
+            hass = self._hass()
+
+            def remote(*_: Any, hass: FakeHass = hass) -> None:
+                hass.states.get("climate.ac").state = "cool"
+                hass.states.get("climate.ac").attributes["temperature"] = 19
+
+            hass.services.side_effect = remote
+            result = await self._call(hass, service, **data)
+            self.assertEqual(result, {"ok": True, "state": "cool", "target_temp": 19.0, "current_temp": 24.5})
+            self.assertEqual(hass.services.calls, [("climate", called[0], {"entity_id": "climate.ac", **called[1]}, True)])
+
+    async def test_refusals_never_reach_home_assistant(self) -> None:
+        for features, service, data, error in (
+            (1, "turn_on", {}, "unsupported_feature"),
+            (self.ALL, "set_hvac_mode", {"hvac_mode": "off"}, "invalid_data"),
+            (self.ALL, "set_hvac_mode", {"hvac_mode": ["cool"]}, "invalid_data"),
+            (self.ALL, "set_hvac_mode", {}, "invalid_data"),
+            (self.ALL, "set_temperature", {"temperature": 31}, "invalid_data"),
+            (self.ALL, "set_temperature", {"temperature": 15.9}, "invalid_data"),
+            (self.ALL, "set_temperature", {"temperature": "22"}, "invalid_data"),
+            (self.ALL, "set_temperature", {"temperature": True}, "invalid_data"),
+            (256, "set_temperature", {"temperature": 22}, "invalid_data"),
+            (self.ALL, "set_fan_mode", {}, "service_not_allowed"),
+        ):
+            hass = self._hass(supported_features=features)
+            self.assertEqual(await self._call(hass, service, **data), {"ok": False, "error": error}, (service, data))
+            self.assertEqual(hass.services.calls, [])
+        hass = self._hass()
+        self.assertEqual((await self._call(hass, "turn_off", "climate.radiator"))["error"], "unsupported_feature")
+        # Without TURN_OFF the mode "off" does it; without that nothing does.
+        hass = self._hass(supported_features=1)
+        self.assertTrue((await self._call(hass, "turn_off"))["ok"])
+        self.assertEqual(hass.services.calls[0][1:3], ("set_hvac_mode", {"entity_id": "climate.ac", "hvac_mode": "off"}))
+        hass = self._hass(supported_features=1, hvac_modes=["cool"])
+        self.assertEqual((await self._call(hass, "turn_off"))["error"], "unsupported_feature")
+
+    async def test_states_and_late_abilities(self) -> None:
+        hass = self._hass()
+        client = _make_client(hass)
+        ws = client._ws = FakeWebSocket()
+        original = channel.STATES_DEBOUNCE_SECONDS, channel.REGISTRY_DEBOUNCE_SECONDS
+        # States go first, as with the real delays.
+        channel.STATES_DEBOUNCE_SECONDS, channel.REGISTRY_DEBOUNCE_SECONDS = 0.01, 0.03
+
+        async def change(entity_id: str, state: str | None = None, **attrs: Any) -> list[dict[str, Any]]:
+            ws.sent.clear()
+            entity = hass.states.get(entity_id)
+            entity.state = state or entity.state
+            entity.attributes = {**entity.attributes, **attrs}
+            client._state_changed(types.SimpleNamespace(data={"entity_id": entity_id}))
+            await asyncio.sleep(0.1)
+            return list(ws.sent)
+
+        try:
+            await client._send_registry()
+            # The remote control: the temperature alone is a change.
+            self.assertEqual(await change("climate.ac", temperature=25), [{"type": "states", "states": [
+                {"entity_id": "climate.ac", "state": "off", "target_temp": 25.0, "current_temp": 24.5}]}])
+            self.assertEqual(await change("climate.ac", fan_mode="low"), [])
+            sent = await change("climate.ac", "heat", min_temp=18)
+            self.assertEqual(sorted(m["type"] for m in sent), ["registry", "states"])
+            registry = next(m for m in sent if m["type"] == "registry")
+            self.assertEqual(next(i for i in registry["appliances"] if i["entity_id"] == "climate.ac")["min_temp"], 18.0)
+            # Offline keeps what it can do.
+            sent = await change("climate.ac", "unavailable", hvac_modes=[])
+            self.assertEqual([m["type"] for m in sent], ["states"])
+            self.assertEqual(await change("climate.radiator", "off"), [])
+            # It tells its modes only after Home Assistant has started.
+            sent = await change("climate.broken", hvac_modes=["cool"])
+            self.assertEqual([m["type"] for m in sent], ["registry"])
+            self.assertIn("climate.broken", [i["entity_id"] for i in sent[0]["appliances"]])
+        finally:
+            channel.STATES_DEBOUNCE_SECONDS, channel.REGISTRY_DEBOUNCE_SECONDS = original
+            client._stop_listening()
 
 
 if __name__ == "__main__":

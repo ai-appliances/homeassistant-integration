@@ -11,10 +11,10 @@ backend resolves which entity you meant and this component executes the action
 locally in your Home Assistant. Home Assistant's own **"expose to Assist"**
 setting decides which entities the speaker can see and control.
 
-> **Status: Phase 2 (developer preview).** Exposed lights, switches and fans
-> can be turned on/off (and lights dimmed) by voice. Home Assistant is linked
-> to your AI Appliances account over OAuth — no tokens to copy. Not ready for
-> general use yet.
+> **Status: Phase 2 (developer preview).** Exposed lights, switches, fans,
+> robot vacuums and air conditioners can be controlled by voice. Home Assistant
+> is linked to your AI Appliances account over OAuth — no tokens to copy. Not
+> ready for general use yet.
 
 ## Requirements
 
@@ -47,6 +47,11 @@ Only entities you expose to voice assistants are visible to the speaker:
 **Settings → Voice assistants → Expose**. Security domains (`lock`,
 `alarm_control_panel`, garage `cover`) are always refused by the backend, even
 if exposed — voice control of those is out of scope by design.
+
+Air conditioners are the `climate` entities that can cool, in a Home Assistant
+that uses °C. Radiators and thermostats that only heat are not shared. Switches
+of the same device (turbo mode, ionizer, display light) belong to the air
+conditioner and are not controlled as appliances of their own.
 
 ## Security
 
