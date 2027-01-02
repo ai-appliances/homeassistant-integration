@@ -32,6 +32,7 @@ ALLOWED_SERVICES: dict[str, frozenset[str]] = {
     "light": frozenset({"turn_on", "turn_off"}),
     "switch": frozenset({"turn_on", "turn_off"}),
     "fan": frozenset({"turn_on", "turn_off"}),
+    "climate": frozenset({"turn_on", "turn_off", "set_hvac_mode", "set_temperature"}),
     "vacuum": frozenset({"start", "pause", "stop", "return_to_base", "locate", "clean_area"}),
 }
 CONTROL_DOMAINS = set(ALLOWED_SERVICES)

@@ -15,6 +15,10 @@ the entity's `state` right after the call.
 Between registries, `{"type": "states", "states": [...]}` carries every change
 of an exposed appliance's state, whoever made it (ADR-0036).
 
+Air conditioners (ADR-0037) are the `climate` entities that can cool, with
+temperatures in °C. Their switches (`Jet mode`, `Ionizer`) carry the air
+conditioner they belong to in `parent`.
+
 The backend resolves what the user meant; this side only executes, and only
 for entities that are still exposed to voice assistants and not in a security
 domain — the first line of defence of ADR-0006.
@@ -30,6 +34,16 @@ from typing import Any
 
 import aiohttp
 
+from homeassistant.components.climate import (
+    ATTR_CURRENT_TEMPERATURE,
+    ATTR_HVAC_MODE,
+    ATTR_HVAC_MODES,
+    ATTR_MAX_TEMP,
+    ATTR_MIN_TEMP,
+    ATTR_TARGET_TEMP_STEP,
+    ClimateEntityFeature,
+    HVACMode,
+)
 from homeassistant.components.homeassistant.exposed_entities import (
     async_listen_entity_updates,
     async_should_expose,
@@ -38,11 +52,13 @@ from homeassistant.components.light import ATTR_SUPPORTED_COLOR_MODES, ColorMode
 from homeassistant.const import (
     ATTR_DEVICE_CLASS,
     ATTR_SUPPORTED_FEATURES,
+    ATTR_TEMPERATURE,
     ATTR_UNIT_OF_MEASUREMENT,
     EVENT_STATE_CHANGED,
     STATE_ON,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
+    UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import (
@@ -79,7 +95,9 @@ REGISTRY_DEBOUNCE_SECONDS = 1.0
 # State changes are collected this long, counted from the first one.
 STATES_DEBOUNCE_SECONDS = 0.5
 # What this component can do, told in every registry.
-FEATURES = ["states"]
+FEATURES = ["states", "climate"]
+# What a device with an air conditioner may have besides it: its parts.
+PART_DOMAINS = {"switch", "light", "fan"}
 # Close codes of the voice backend: the token is no longer valid (expired
 # after its hour, or revoked) / the account unlinked this hub.
 CLOSE_TOKEN_INVALID = 4401
@@ -102,6 +120,9 @@ class ChannelClient:
         self._known: dict[str, dict[str, Any]] = {}
         # Battery sensor -> its vacuum: the sensor itself is never sent.
         self._battery_of: dict[str, str] = {}
+        # What every exposed climate entity could do at the last registry, None
+        # for one that was left out of it.
+        self._climates: dict[str, dict[str, Any] | None] = {}
         self._changed: set[str] = set()
         self._states_timer: asyncio.TimerHandle | None = None
 
@@ -211,6 +232,11 @@ class ChannelClient:
                 if err is not None:
                     result.update(err)
                     return result
+            elif domain == "climate":
+                service, data, error = self._climate_service(service, state, command.get("data"))
+                if error is not None:
+                    result["error"] = error
+                    return result
             elif domain == "light":
                 data = _light_data(command.get("data"))
             else:
@@ -223,12 +249,63 @@ class ChannelClient:
                 result["ok"] = True
                 if (after := self.hass.states.get(entity_id)) is not None:
                     result["state"] = after.state
+                    if domain == "climate":
+                        result.update(_climate_temperatures(after))
             except TimeoutError:
                 result["error"] = "timeout"
             except Exception as err:  # noqa: BLE001 — any service failure is reported back
                 _LOGGER.warning("Command %s.%s on %s failed: %s", domain, service, entity_id, err)
                 result["error"] = "service_failed"
         return result
+
+    def _climate_abilities(self, state: Any) -> dict[str, Any] | None:
+        """What an air conditioner can do, as the registry tells it; None for
+        a climate entity the speaker does not control (a radiator, °F)."""
+        attrs = state.attributes or {}
+        raw_modes = attrs.get(ATTR_HVAC_MODES)
+        modes = [str(m) for m in raw_modes] if isinstance(raw_modes, (list, tuple)) else []
+        if HVACMode.COOL not in modes or self.hass.config.units.temperature_unit != UnitOfTemperature.CELSIUS:
+            return None
+        return {
+            "modes": [m for m in modes if m != HVACMode.OFF],
+            "turn_on": _has_feature(attrs, ClimateEntityFeature.TURN_ON),
+            "min_temp": _degrees(attrs.get(ATTR_MIN_TEMP)),
+            "max_temp": _degrees(attrs.get(ATTR_MAX_TEMP)),
+            "temp_step": _degrees(attrs.get(ATTR_TARGET_TEMP_STEP)) or 1.0,
+        }
+
+    def _climate_service(
+        self, service: str, state: Any, raw_data: Any
+    ) -> tuple[str, dict[str, Any], str | None]:
+        """Check a climate call_service: (service to call, its data, error)."""
+        abilities = self._climate_abilities(state)
+        if abilities is None:
+            return service, {}, "unsupported_feature"
+        attrs = state.attributes or {}
+        data = raw_data if isinstance(raw_data, Mapping) else {}
+        if service == "turn_on":
+            return service, {}, None if abilities["turn_on"] else "unsupported_feature"
+        if service == "turn_off":
+            if _has_feature(attrs, ClimateEntityFeature.TURN_OFF):
+                return service, {}, None
+            if HVACMode.OFF in attrs[ATTR_HVAC_MODES]:
+                return "set_hvac_mode", {ATTR_HVAC_MODE: str(HVACMode.OFF)}, None
+            return service, {}, "unsupported_feature"
+        if service == "set_hvac_mode":
+            mode = data.get("hvac_mode")
+            if not isinstance(mode, str) or mode not in abilities["modes"]:
+                return service, {}, "invalid_data"
+            return service, {ATTR_HVAC_MODE: mode}, None
+        value = _degrees(data.get("temperature"))
+        low, high = abilities["min_temp"], abilities["max_temp"]
+        if (
+            value is None
+            or not _has_feature(attrs, ClimateEntityFeature.TARGET_TEMPERATURE)
+            or (low is not None and value < low)
+            or (high is not None and value > high)
+        ):
+            return service, {}, "invalid_data"
+        return service, {ATTR_TEMPERATURE: value}, None
 
     def _vacuum_service_data(
         self, service: str, entity_id: str, state: Any, raw_data: Any
@@ -343,6 +420,8 @@ class ChannelClient:
             for floor in floors_reg.async_list_floors()
         ]
         appliances = []
+        climates: dict[str, dict[str, Any] | None] = {}
+        devices_of: dict[str, tuple[str, Any]] = {}  # entity -> (its device, its registry entry)
         for state in self.hass.states.async_all():
             domain = state.domain
             if domain in SECURITY_DOMAINS or domain not in CONTROL_DOMAINS | READ_DOMAINS:
@@ -352,6 +431,11 @@ class ChannelClient:
             entry = entities.async_get(state.entity_id)
             if entry is not None and (entry.entity_category is not None or entry.hidden_by is not None):
                 continue
+            abilities = None
+            if domain == "climate":
+                abilities = climates[state.entity_id] = self._climate_abilities(state)
+                if abilities is None:
+                    continue
             raw_area_id = entry.area_id if entry else None
             if raw_area_id is None and entry is not None and entry.device_id:
                 device = devices.async_get(entry.device_id)
@@ -381,7 +465,13 @@ class ChannelClient:
                 item["battery"] = self._read_vacuum_battery(state.entity_id, state)
                 item["capabilities"] = _vacuum_capabilities(state)
                 item["cleanable_area_ids"] = _vacuum_cleanable_area_ids(entry, areas_reg)
+            elif abilities is not None:
+                item.update(abilities, **_climate_temperatures(state))
+            if entry is not None and entry.device_id:
+                devices_of[state.entity_id] = (entry.device_id, entry)
             appliances.append(item)
+        self._climates = climates
+        _mark_parts(appliances, devices_of, devices)
         return {
             "type": "registry",
             "features": list(FEATURES),
@@ -414,6 +504,8 @@ class ChannelClient:
         """Every state change of the home comes here: drop the others fast."""
         entity_id = event.data["entity_id"]
         entity_id = self._battery_of.get(entity_id, entity_id)
+        if entity_id in self._climates:
+            self._climate_changed(entity_id)
         if entity_id not in self._known:
             return
         self._changed.add(entity_id)
@@ -422,6 +514,18 @@ class ChannelClient:
                 STATES_DEBOUNCE_SECONDS,
                 lambda: self.hass.async_create_task(self._send_states()),
             )
+
+    @callback
+    def _climate_changed(self, entity_id: str) -> None:
+        """Limits may depend on the mode, and a cloud air conditioner may learn
+        its modes late: what it can do goes in a new registry."""
+        state = self.hass.states.get(entity_id)
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return
+        abilities = self._climate_abilities(state)
+        if abilities != self._climates[entity_id]:
+            self._climates[entity_id] = abilities
+            self._schedule_resend()
 
     async def _send_states(self) -> None:
         """What changed since the backend last heard; attributes alone do not count."""
@@ -435,6 +539,8 @@ class ChannelClient:
             now: dict[str, Any] = {"state": state.state if state is not None else STATE_UNAVAILABLE}
             if entity_id.startswith("vacuum."):
                 now["battery"] = self._read_vacuum_battery(entity_id, state) if state is not None else None
+            elif entity_id.startswith("climate."):
+                now.update(_climate_temperatures(state))
             if now != self._known[entity_id]:
                 self._known[entity_id] = now
                 states.append({"entity_id": entity_id, **now})
@@ -450,6 +556,7 @@ class ChannelClient:
     def _forget_states(self) -> None:
         self._known = {}
         self._battery_of = {}
+        self._climates = {}
         self._changed = set()
         if self._states_timer is not None:
             self._states_timer.cancel()
@@ -490,7 +597,57 @@ class ChannelClient:
 
 def _known_state(item: Mapping[str, Any]) -> dict[str, Any]:
     """The live part of a registry item, as `states` sends it."""
-    return {key: item[key] for key in ("state", "battery") if key in item}
+    return {key: item[key] for key in ("state", "battery", "target_temp", "current_temp") if key in item}
+
+
+def _degrees(raw: Any) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        return None
+    return float(raw)
+
+
+def _has_feature(attrs: Mapping[str, Any], feature: int) -> bool:
+    raw = attrs.get(ATTR_SUPPORTED_FEATURES, 0)
+    return isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 and bool(raw & feature)
+
+
+def _climate_temperatures(state: Any) -> dict[str, float | None]:
+    """The temperatures of an air conditioner now: set and measured."""
+    attrs = (state.attributes or {}) if state is not None else {}
+    can_set = _has_feature(attrs, ClimateEntityFeature.TARGET_TEMPERATURE)
+    return {
+        "target_temp": _degrees(attrs.get(ATTR_TEMPERATURE)) if can_set else None,
+        "current_temp": _degrees(attrs.get(ATTR_CURRENT_TEMPERATURE)),
+    }
+
+
+def _mark_parts(
+    appliances: list[dict[str, Any]], devices_of: dict[str, tuple[str, Any]], devices: dr.DeviceRegistry
+) -> None:
+    """`parent` and `part_name` for the switches of an air conditioner's device.
+    A device with several of them leaves it unclear whose part it is."""
+    units: dict[str, list[str]] = {}
+    for item in appliances:
+        entity_id = item["entity_id"]
+        if entity_id.startswith("climate.") and entity_id in devices_of:
+            units.setdefault(devices_of[entity_id][0], []).append(entity_id)
+    for item in appliances:
+        if item["entity_id"].split(".")[0] not in PART_DOMAINS or item["entity_id"] not in devices_of:
+            continue
+        device_id, entry = devices_of[item["entity_id"]]
+        if len(units.get(device_id, ())) != 1:
+            continue
+        item["parent"] = units[device_id][0]
+        item["part_name"] = _part_name(entry, devices.async_get(device_id)) or item["name"]
+
+
+def _part_name(entry: Any, device: Any) -> str:
+    """The entity's own name; older integrations put the device's name before it."""
+    name = (entry.original_name or "").strip()
+    for device_name in (device.name_by_user, device.name) if device is not None else ():
+        if device_name and name.lower().startswith(device_name.lower() + " "):
+            return name[len(device_name):].strip()
+    return name
 
 
 def _vacuum_capabilities(state: Any) -> list[str]:
