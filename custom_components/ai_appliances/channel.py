@@ -19,6 +19,10 @@ Air conditioners (ADR-0037) are the `climate` entities that can cool, with
 temperatures in °C. Their switches (`Jet mode`, `Ionizer`) carry the air
 conditioner they belong to in `parent`.
 
+A WLED strip (ADR-0038) is one light with `strip`, whatever the number of its
+segments; `set_strip` changes its effect, palette, speed and colour. See
+`strips.py`.
+
 The backend resolves what the user meant; this side only executes, and only
 for entities that are still exposed to voice assistants and not in a security
 domain — the first line of defence of ADR-0006.
@@ -79,6 +83,7 @@ from .const import (
     VACUUM_CAPABILITY_FEATURES,
 )
 from .oauth import ChannelAuthRevoked, OAuthChannelAuth, StaticChannelAuth
+from .strips import InvalidStripData, MainNotExposed, Strip, find_strip, set_calls, strip_abilities, strip_now, switch_calls
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -95,7 +100,7 @@ REGISTRY_DEBOUNCE_SECONDS = 1.0
 # State changes are collected this long, counted from the first one.
 STATES_DEBOUNCE_SECONDS = 0.5
 # What this component can do, told in every registry.
-FEATURES = ["states", "climate"]
+FEATURES = ["states", "climate", "strip"]
 # What a device with an air conditioner may have besides it: its parts.
 PART_DOMAINS = {"switch", "light", "fan"}
 # Close codes of the voice backend: the token is no longer valid (expired
@@ -123,6 +128,10 @@ class ChannelClient:
         # What every exposed climate entity could do at the last registry, None
         # for one that was left out of it.
         self._climates: dict[str, dict[str, Any] | None] = {}
+        # Every entity of a strip -> the light that stands for it, and what each
+        # strip could do at the last registry.
+        self._strip_of: dict[str, str] = {}
+        self._strips: dict[str, tuple[Strip, dict[str, Any]]] = {}
         self._changed: set[str] = set()
         self._states_timer: asyncio.TimerHandle | None = None
 
@@ -210,6 +219,10 @@ class ChannelClient:
             result["error"] = "service_not_allowed"
         elif not async_should_expose(self.hass, ASSISTANT, entity_id):
             result["error"] = "not_exposed"
+        elif domain == "light" and (strip := find_strip(self.hass, entity_id, self._exposed)) is not None:
+            return await self._execute_strip(strip, service, command, result)
+        elif service == "set_strip":
+            result["error"] = "unsupported_feature"
         elif (
             domain != "vacuum"
             and command.get("only_if_on")
@@ -257,6 +270,37 @@ class ChannelClient:
                 _LOGGER.warning("Command %s.%s on %s failed: %s", domain, service, entity_id, err)
                 result["error"] = "service_failed"
         return result
+
+    def _exposed(self, entity_id: str) -> bool:
+        return async_should_expose(self.hass, ASSISTANT, entity_id)
+
+    async def _execute_strip(
+        self, strip: Strip, service: str, command: dict[str, Any], result: dict[str, Any]
+    ) -> dict[str, Any]:
+        state = strip_now(self.hass, strip)["state"]
+        if command.get("only_if_on") and state != STATE_ON:
+            return {**result, "ok": True, "skipped": True}
+        if state == STATE_UNAVAILABLE:
+            return {**result, "error": "unavailable"}
+        try:
+            if service == "set_strip":
+                calls = set_calls(self.hass, strip, command.get("data"))
+            else:
+                calls = switch_calls(self.hass, strip, service, _light_data(command.get("data")).get("brightness_pct"))
+        except InvalidStripData:
+            return {**result, "error": "invalid_data"}
+        except MainNotExposed:
+            return {**result, "error": "not_exposed"}
+        try:
+            async with asyncio.timeout(SERVICE_TIMEOUT_SECONDS):
+                for domain, name, data in calls:
+                    await self.hass.services.async_call(domain, name, data, blocking=True)
+        except TimeoutError:
+            return {**result, "error": "timeout"}
+        except Exception as err:  # noqa: BLE001 — any service failure is reported back
+            _LOGGER.warning("Command %s on the strip %s failed: %s", service, strip.entity_id, err)
+            return {**result, "error": "service_failed"}
+        return {**result, "ok": True, **strip_now(self.hass, strip)}
 
     def _climate_abilities(self, state: Any) -> dict[str, Any] | None:
         """What an air conditioner can do, as the registry tells it; None for
@@ -422,6 +466,7 @@ class ChannelClient:
         appliances = []
         climates: dict[str, dict[str, Any] | None] = {}
         devices_of: dict[str, tuple[str, Any]] = {}  # entity -> (its device, its registry entry)
+        strips: dict[str, tuple[Strip, dict[str, Any]]] = {}
         for state in self.hass.states.async_all():
             domain = state.domain
             if domain in SECURITY_DOMAINS or domain not in CONTROL_DOMAINS | READ_DOMAINS:
@@ -436,7 +481,12 @@ class ChannelClient:
                 abilities = climates[state.entity_id] = self._climate_abilities(state)
                 if abilities is None:
                     continue
+            strip = find_strip(self.hass, state.entity_id, self._exposed) if domain == "light" else None
+            if strip is not None and state.entity_id != strip.entity_id:
+                continue
             raw_area_id = entry.area_id if entry else None
+            if strip is not None and (device := devices.async_get(strip.device_id)) is not None and device.area_id:
+                raw_area_id = device.area_id
             if raw_area_id is None and entry is not None and entry.device_id:
                 device = devices.async_get(entry.device_id)
                 raw_area_id = device.area_id if device else None
@@ -467,10 +517,16 @@ class ChannelClient:
                 item["cleanable_area_ids"] = _vacuum_cleanable_area_ids(entry, areas_reg)
             elif abilities is not None:
                 item.update(abilities, **_climate_temperatures(state))
+            if strip is not None:
+                able = strip_abilities(self.hass, strip)
+                strips[strip.entity_id] = (strip, able)
+                item.update(self._strip_item(strip, able, state, devices.async_get(strip.device_id)))
             if entry is not None and entry.device_id:
                 devices_of[state.entity_id] = (entry.device_id, entry)
             appliances.append(item)
         self._climates = climates
+        self._strips = strips
+        self._strip_of = {member: lead for lead, (strip, _) in strips.items() for member in strip.members}
         _mark_parts(appliances, devices_of, devices)
         return {
             "type": "registry",
@@ -478,6 +534,31 @@ class ChannelClient:
             "appliances": appliances,
             "areas": areas,
             "floors": floors,
+        }
+
+    def _strip_item(self, strip: Strip, able: dict[str, Any], state: Any, device: Any) -> dict[str, Any]:
+        """What a strip's registry item has different from a plain light's."""
+        entities = er.async_get(self.hass)
+        aliases: set[str] = set()
+        for entity_id in strip.lights:
+            if (entry := entities.async_get(entity_id)) is not None:
+                aliases |= {a for a in entry.aliases or () if isinstance(a, str) and a}
+                # A name the user gave to the light of the strip keeps working.
+                if entity_id == strip.entity_id and entry.name:
+                    aliases.add(entry.name)
+        name = (device.name_by_user or device.name) if device is not None else None
+        name = state.name if len(strip.lights) == 1 or not name else name
+        now = strip_now(self.hass, strip)
+        return {
+            "name": name,
+            "aliases": sorted(aliases - {name}),
+            "state": now["state"],
+            "brightness": True,
+            "color_temp": False,
+            "strip": {
+                "audio": able["audio"], "effects": able["effects"], "palettes": able["palettes"],
+                "brightness_pct": now["brightness_pct"], "segments": now["segments"],
+            },
         }
 
     async def _send_registry(self) -> None:
@@ -504,6 +585,9 @@ class ChannelClient:
         """Every state change of the home comes here: drop the others fast."""
         entity_id = event.data["entity_id"]
         entity_id = self._battery_of.get(entity_id, entity_id)
+        entity_id = self._strip_of.get(entity_id, entity_id)
+        if entity_id in self._strips:
+            self._strip_changed(entity_id)
         if entity_id in self._climates:
             self._climate_changed(entity_id)
         if entity_id not in self._known:
@@ -527,6 +611,17 @@ class ChannelClient:
             self._climates[entity_id] = abilities
             self._schedule_resend()
 
+    @callback
+    def _strip_changed(self, entity_id: str) -> None:
+        """Segments come and go in WLED, and new firmware brings new effects."""
+        strip, known = self._strips[entity_id]
+        if strip_now(self.hass, strip)["state"] == STATE_UNAVAILABLE:
+            return  # away: what it can do is still the same
+        able = strip_abilities(self.hass, strip)
+        if able != known:
+            self._strips[entity_id] = (strip, able)
+            self._schedule_resend()
+
     async def _send_states(self) -> None:
         """What changed since the backend last heard; attributes alone do not count."""
         self._states_timer = None
@@ -541,6 +636,8 @@ class ChannelClient:
                 now["battery"] = self._read_vacuum_battery(entity_id, state) if state is not None else None
             elif entity_id.startswith("climate."):
                 now.update(_climate_temperatures(state))
+            elif entity_id in self._strips:
+                now = strip_now(self.hass, self._strips[entity_id][0])
             if now != self._known[entity_id]:
                 self._known[entity_id] = now
                 states.append({"entity_id": entity_id, **now})
@@ -557,6 +654,8 @@ class ChannelClient:
         self._known = {}
         self._battery_of = {}
         self._climates = {}
+        self._strips = {}
+        self._strip_of = {}
         self._changed = set()
         if self._states_timer is not None:
             self._states_timer.cancel()
@@ -597,7 +696,10 @@ class ChannelClient:
 
 def _known_state(item: Mapping[str, Any]) -> dict[str, Any]:
     """The live part of a registry item, as `states` sends it."""
-    return {key: item[key] for key in ("state", "battery", "target_temp", "current_temp") if key in item}
+    known = {key: item[key] for key in ("state", "battery", "target_temp", "current_temp") if key in item}
+    if "strip" in item:
+        known |= {key: item["strip"][key] for key in ("brightness_pct", "segments")}
+    return known
 
 
 def _degrees(raw: Any) -> float | None:

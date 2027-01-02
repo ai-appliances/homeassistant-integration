@@ -29,7 +29,8 @@ DEFAULT_BACKEND_URL = "wss://app.ai-appliance.store/ha-channel"
 # v1 scope (ADR-0006, ADR-0027): per-domain service allowlists for call_service,
 # and read-only sensor domains.
 ALLOWED_SERVICES: dict[str, frozenset[str]] = {
-    "light": frozenset({"turn_on", "turn_off"}),
+    # `set_strip` is ours, not a Home Assistant service (ADR-0038).
+    "light": frozenset({"turn_on", "turn_off", "set_strip"}),
     "switch": frozenset({"turn_on", "turn_off"}),
     "fan": frozenset({"turn_on", "turn_off"}),
     "climate": frozenset({"turn_on", "turn_off", "set_hvac_mode", "set_temperature"}),
