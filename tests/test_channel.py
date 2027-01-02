@@ -82,6 +82,7 @@ def _install_ha_stubs() -> None:
     const.ATTR_TEMPERATURE = "temperature"
     const.ATTR_UNIT_OF_MEASUREMENT = "unit_of_measurement"
     const.EVENT_STATE_CHANGED = "state_changed"
+    const.STATE_OFF = "off"
     const.STATE_ON = "on"
     const.STATE_UNAVAILABLE = "unavailable"
     const.STATE_UNKNOWN = "unknown"
@@ -156,6 +157,7 @@ def _install_ha_stubs() -> None:
 
     light.ATTR_SUPPORTED_COLOR_MODES = "supported_color_modes"
     light.ColorMode = ColorMode
+    light.DATA_COMPONENT = "light"
     sys.modules["homeassistant.components.light"] = light
     ha_components.light = light
 
@@ -285,6 +287,9 @@ def _install_ha_stubs() -> None:
         device_class: str | None = None
         original_device_class: str | None = None
         original_name: str | None = None
+        name: str | None = None
+        platform: str = ""
+        unique_id: str = ""
         options: dict[str, Any] = field(default_factory=dict)
 
         def __post_init__(self) -> None:
@@ -482,7 +487,7 @@ def _make_client(hass: FakeHass) -> ChannelClient:
 class TestConstants(unittest.TestCase):
     def test_domains_and_allowed_services(self) -> None:
         self.assertEqual(CONTROL_DOMAINS, {"light", "switch", "fan", "vacuum", "climate"})
-        self.assertEqual(ALLOWED_SERVICES["light"], frozenset({"turn_on", "turn_off"}))
+        self.assertEqual(ALLOWED_SERVICES["light"], frozenset({"turn_on", "turn_off", "set_strip"}))
         self.assertEqual(ALLOWED_SERVICES["switch"], frozenset({"turn_on", "turn_off"}))
         self.assertEqual(ALLOWED_SERVICES["fan"], frozenset({"turn_on", "turn_off"}))
         self.assertEqual(
@@ -1331,7 +1336,7 @@ class TestLiveStates(unittest.IsolatedAsyncioTestCase):
 
     def test_registry_tells_features_brightness_and_battery(self) -> None:
         payload = _make_client(self._hass()).registry()
-        self.assertEqual(payload["features"], ["states", "climate"])
+        self.assertEqual(payload["features"], ["states", "climate", "strip"])
         items = {a["entity_id"]: a for a in payload["appliances"]}
         self.assertTrue(items["light.lamp"]["brightness"])
         self.assertTrue(items["light.dim"]["brightness"])
