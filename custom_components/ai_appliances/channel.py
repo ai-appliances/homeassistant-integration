@@ -103,6 +103,8 @@ STATES_DEBOUNCE_SECONDS = 0.5
 FEATURES = ["states", "climate", "strip"]
 # What a device with an air conditioner may have besides it: its parts.
 PART_DOMAINS = {"switch", "light", "fan"}
+# In the key or the name of a sensor that does not measure the room.
+OUTDOOR_WORDS = ("outdoor", "outside", "outer", "exterior", "external", "наруж", "внешн", "улиц", "зовніш", "вулиц")
 # Close codes of the voice backend: the token is no longer valid (expired
 # after its hour, or revoked) / the account unlinked this hub.
 CLOSE_TOKEN_INVALID = 4401
@@ -726,7 +728,8 @@ def _climate_temperatures(state: Any) -> dict[str, float | None]:
 def _mark_parts(
     appliances: list[dict[str, Any]], devices_of: dict[str, tuple[str, Any]], devices: dr.DeviceRegistry
 ) -> None:
-    """`parent` and `part_name` for the switches of an air conditioner's device.
+    """`parent` and `part_name` for the switches of an air conditioner's device
+    and for its own thermometer: the air conditioner shows that number itself.
     A device with several of them leaves it unclear whose part it is."""
     units: dict[str, list[str]] = {}
     for item in appliances:
@@ -734,13 +737,22 @@ def _mark_parts(
         if entity_id.startswith("climate.") and entity_id in devices_of:
             units.setdefault(devices_of[entity_id][0], []).append(entity_id)
     for item in appliances:
-        if item["entity_id"].split(".")[0] not in PART_DOMAINS or item["entity_id"] not in devices_of:
+        if item["entity_id"] not in devices_of:
             continue
         device_id, entry = devices_of[item["entity_id"]]
+        if item["entity_id"].split(".")[0] not in PART_DOMAINS and not _is_room_thermometer(item, entry):
+            continue
         if len(units.get(device_id, ())) != 1:
             continue
         item["parent"] = units[device_id][0]
         item["part_name"] = _part_name(entry, devices.async_get(device_id)) or item["name"]
+
+
+def _is_room_thermometer(item: dict[str, Any], entry: Any) -> bool:
+    if item.get("device_class") != "temperature":
+        return False
+    names = (item["entity_id"], item["name"], entry.original_name, getattr(entry, "translation_key", None))
+    return not any(word in str(name or "").lower() for name in names for word in OUTDOOR_WORDS)
 
 
 def _part_name(entry: Any, device: Any) -> str:
